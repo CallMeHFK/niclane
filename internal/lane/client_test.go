@@ -86,6 +86,9 @@ func TestEgressPreservesHalfClose(t *testing.T) {
 	if err := h.CloseWrite(); err != nil {
 		t.Fatal(err)
 	}
+	if got := l.Stats().ConnsActive.Load(); got != 1 {
+		t.Fatalf("ConnsActive = %d after half-close; only full Close may decrement the gauge", got)
+	}
 	select {
 	case <-gotFIN:
 	case <-time.After(3 * time.Second):

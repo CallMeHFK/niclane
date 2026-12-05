@@ -21,6 +21,18 @@
   Health-probe paths were already bounded and fail-closed semantics are
   unchanged. Regression tests cover FIN propagation through both
   protocols and goroutine boundedness under failure-path churn.
+- **Fixed: upstream handshakes now honor the caller's deadline**: a
+  proxy that completed the TCP connect and then stalled held a health
+  probe for the full 15s handshake default while the probe budget was
+  5s, stretching probe rounds to three times the configured interval and
+  delaying candidate retirement. The context deadline now caps the
+  handshake whenever it is sooner, and cancellation without a deadline
+  unblocks the pending read; callers imposing no budget keep the 15s
+  default. Both the SOCKS5 and HTTP CONNECT handshakes are fixed.
+- **Fixed: release notes exclude scoped conventional commits**: the
+  changelog filter now matches `docs`/`chore`/`test` with or without a
+  scope or `!`, so housekeeping commits no longer leak into release
+  bodies.
 
 ## 0.4.1 — 2026-10-28
 

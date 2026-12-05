@@ -74,11 +74,25 @@ func (s *Server) Serve(ln net.Listener) error {
 		if s.Ctx != nil {
 			ctx := s.Ctx
 			go func() {
-				<-ctx.Done()
-				_ = conn.Close()
+				// The shutdown watcher must exit when the connection is done,
+				// not only when the lane stops: a watcher parked on ctx.Done()
+				// for the process lifetime leaks one goroutine (and its conn)
+				// per accepted connection, which accumulates without bound
+				// under client churn on a failing uplink.
+				finished := make(chan struct{})
+				defer close(finished)
+				go func() {
+					select {
+					case <-ctx.Done():
+						_ = conn.Close()
+					case <-finished:
+					}
+				}()
+				s.handle(conn)
 			}()
+		} else {
+			go s.handle(conn)
 		}
-		go s.handle(conn)
 	}
 }
 

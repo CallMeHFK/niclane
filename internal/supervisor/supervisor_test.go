@@ -2,14 +2,17 @@ package supervisor
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func testLogger() *slog.Logger {
@@ -243,5 +246,94 @@ func TestReloadAppliesGlobalDiscoveryToDiscoverLanes(t *testing.T) {
 	got := sup.lanes["d"].disc
 	if got == nil || len(got.Ports) != 2 || got.Ports[1] != 10809 {
 		t.Fatalf("restarted lane has discovery = %+v, want ports [10808 10809]", got)
+	}
+}
+
+// TestFailurePathChurnBounded drives the full serve path the way a failing
+// phone uplink does: the upstream accepts TCP and immediately closes (the
+// "candidate unhealthy EOF" shape), and clients retry in a loop. Every
+// finished connection must release its goroutines; before the fix each one
+// left a shutdown watcher parked for the process lifetime, so goroutines and
+// retained connections grew linearly with churn until the host OOMed.
+func TestFailurePathChurnBounded(t *testing.T) {
+	upLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upLn.Close()
+	go func() {
+		for {
+			c, err := upLn.Accept()
+			if err != nil {
+				return
+			}
+			c.Close() // EOF during the upstream handshake
+		}
+	}()
+	probe, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lp := probe.Addr().(*net.TCPAddr).Port
+	probe.Close()
+
+	cfg := writeCfg(t, fmt.Sprintf(`log_level: error
+lanes:
+  - name: phone
+    listen: 127.0.0.1:%d
+    type: socks5
+    strict: true
+    candidates:
+      - upstream: http://%s
+    discover:
+      interfaces: ["niclane-missing0"]
+      interval: 2s
+      probe_url: http://probe.example/
+`, lp, upLn.Addr().String()))
+	sup, err := New(cfg, testLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := sup.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer sup.Stop()
+	time.Sleep(300 * time.Millisecond)
+	base := runtime.NumGoroutine()
+
+	addr := fmt.Sprintf("127.0.0.1:%d", lp)
+	for i := 0; i < 150; i++ {
+		c, err := net.DialTimeout("tcp", addr, 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.SetDeadline(time.Now().Add(2 * time.Second))
+		if _, err := c.Write([]byte{5, 1, 0}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.ReadFull(c, make([]byte, 2)); err != nil {
+			t.Fatal(err)
+		}
+		req := []byte{5, 1, 0, 3, byte(len("example.com"))}
+		req = append(req, "example.com"...)
+		req = append(req, 0x01, 0xbb)
+		if _, err := c.Write(req); err != nil {
+			t.Fatal(err)
+		}
+		io.ReadFull(c, make([]byte, 10)) // reply (failure code) or close
+		c.Close()
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		n := runtime.NumGoroutine()
+		if n <= base+4 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("goroutines grew from %d to %d after 150 failed connections; the failure path retains goroutines per connection", base, n)
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }

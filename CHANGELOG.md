@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.4.2 — 2026-12-05
+
+- **Fixed: unbounded memory growth on the failure path**: a flapping uplink
+  (clients retrying against a dead or stalled upstream) grew RSS without
+  bound until the host OOMed, while healthy idle instances stayed flat.
+  Two defects let every client connection leave resources behind for the
+  process lifetime:
+  - The SOCKS5 and HTTP proxy shutdown watchers parked on the lane context
+    and never exited when their connection finished, leaking one goroutine
+    and its retained connection per accepted connection. Watchers now exit
+    with the connection they guard.
+  - The lane egress wrapper and the hijacked-connection wrapper embed
+    `net.Conn`, whose method set lacks `CloseWrite`, so the relay's
+    half-close silently degraded to a no-op: a client that FINed never
+    signalled the upstream, and tunnels whose peer waits for that FIN
+    wedged forever under the default (no) `idle_timeout`, retaining both
+    relay goroutines and their buffers. Both wrappers now forward
+    `CloseWrite`.
+  Health-probe paths were already bounded and fail-closed semantics are
+  unchanged. Regression tests cover FIN propagation through both
+  protocols and goroutine boundedness under failure-path churn.
+- **Fixed: upstream handshakes now honor the caller's deadline**: a
+  proxy that completed the TCP connect and then stalled held a health
+  probe for the full 15s handshake default while the probe budget was
+  5s, stretching probe rounds to three times the configured interval and
+  delaying candidate retirement. The context deadline now caps the
+  handshake whenever it is sooner, and cancellation without a deadline
+  unblocks the pending read; callers imposing no budget keep the 15s
+  default. Both the SOCKS5 and HTTP CONNECT handshakes are fixed.
+- **Fixed: release notes exclude scoped conventional commits**: the
+  changelog filter now matches `docs`/`chore`/`test` with or without a
+  scope or `!`, so housekeeping commits no longer leak into release
+  bodies.
+
 ## 0.4.1 — 2026-10-28
 
 - **Discovery on links without a default route**: a link configured with

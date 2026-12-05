@@ -2,12 +2,15 @@ package httpproxy
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -217,4 +220,168 @@ func mustURL(t *testing.T, raw string) *url.URL {
 		t.Fatal(err)
 	}
 	return u
+}
+
+// startFinWaitBackend accepts connections, drains until the peer's FIN, then
+// answers "goodbye" — a backend that waits for the client to half-close.
+func startFinWaitBackend(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				one := make([]byte, 1)
+				for {
+					if _, err := c.Read(one); err != nil {
+						break // FIN: the relay half-closed this side
+					}
+				}
+				c.Write([]byte("goodbye"))
+			}(c)
+		}
+	}()
+	return ln.Addr().String()
+}
+
+// startEchoBackend is a raw TCP echo server used as a CONNECT target.
+func startEchoBackend(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				buf := make([]byte, 4096)
+				for {
+					n, err := c.Read(buf)
+					if n > 0 {
+						if _, werr := c.Write(buf[:n]); werr != nil {
+							return
+						}
+					}
+					if err != nil {
+						return
+					}
+				}
+			}(c)
+		}
+	}()
+	return ln.Addr().String()
+}
+
+// readConnectHead reads the CONNECT response head byte-by-byte (no
+// over-read into the tunnel payload) and returns it.
+func readConnectHead(t *testing.T, conn net.Conn) string {
+	t.Helper()
+	var head []byte
+	one := make([]byte, 1)
+	for {
+		n, err := conn.Read(one)
+		if n > 0 {
+			head = append(head, one[0])
+			if len(head) >= 4 && string(head[len(head)-4:]) == "\r\n\r\n" {
+				return string(head)
+			}
+		}
+		if err != nil {
+			t.Fatalf("read CONNECT head: %v", err)
+		}
+	}
+}
+
+// TestConnectTunnelHalfCloseReachesBackend: the hijacked-connection wrapper
+// must forward CloseWrite, or the relay's half-close is a no-op and a backend
+// waiting for the client's FIN never replies (the tunnel then wedges for the
+// process lifetime when no idle timeout is configured).
+func TestConnectTunnelHalfCloseReachesBackend(t *testing.T) {
+	backend := startFinWaitBackend(t)
+	l := newLane(t, &config.LaneConfig{Name: "lo", Listen: "127.0.0.1:0", BindIP: "127.0.0.1"})
+	proxy := startProxy(t, l)
+
+	conn, err := net.Dial("tcp", proxy.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", backend, backend)
+	if head := readConnectHead(t, conn); !strings.Contains(head, "200") {
+		t.Fatalf("CONNECT failed: %q", head)
+	}
+	if _, err := conn.Write([]byte("hi")); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.(*net.TCPConn).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	buf := make([]byte, 7)
+	if _, err := io.ReadFull(conn, buf); err != nil {
+		t.Fatalf("no response after client half-close: %v (egress FIN never reached the backend)", err)
+	}
+	if string(buf) != "goodbye" {
+		t.Fatalf("got %q, want %q", string(buf), "goodbye")
+	}
+}
+
+// TestConnectWatchersExitWithTunnels: the per-tunnel shutdown watcher must
+// exit when the tunnel finishes. Parked on the lane context for the process
+// lifetime, it leaked one goroutine per CONNECT — and with the half-close
+// defect the relay goroutines wedged too, accumulating buffers without bound
+// under failure-path churn.
+func TestConnectWatchersExitWithTunnels(t *testing.T) {
+	echo := startEchoBackend(t)
+	l := newLane(t, &config.LaneConfig{Name: "lo", Listen: "127.0.0.1:0", BindIP: "127.0.0.1"})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	srv := httptest.NewServer(NewHandler(l, discardLogger(), 0, ctx))
+	defer srv.Close()
+	time.Sleep(100 * time.Millisecond)
+	base := runtime.NumGoroutine()
+	for i := 0; i < 20; i++ {
+		conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn.SetDeadline(time.Now().Add(5 * time.Second))
+		fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", echo, echo)
+		if head := readConnectHead(t, conn); !strings.Contains(head, "200") {
+			t.Fatalf("CONNECT failed: %q", head)
+		}
+		if _, err := conn.Write([]byte("ping")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.ReadFull(conn, make([]byte, 4)); err != nil {
+			t.Fatal(err)
+		}
+		conn.Close()
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		n := runtime.NumGoroutine()
+		if n <= base+2 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("goroutines grew from %d to %d after 20 finished tunnels; shutdown watchers or relay goroutines outlive their tunnels", base, n)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }

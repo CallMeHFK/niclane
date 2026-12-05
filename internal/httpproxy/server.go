@@ -123,9 +123,16 @@ func (h *Handler) handleConnect(w http.ResponseWriter, r *http.Request) {
 
 	if h.Ctx != nil {
 		ctx := h.Ctx
+		// Bounded watcher: exit when the tunnel finishes, not only on lane
+		// shutdown, so finished tunnels do not leak a goroutine each.
+		finished := make(chan struct{})
+		defer close(finished)
 		go func() {
-			<-ctx.Done()
-			_ = src.Close()
+			select {
+			case <-ctx.Done():
+				_ = src.Close()
+			case <-finished:
+			}
 		}()
 	}
 	// Hijacked conns bypass net/http deadlines; relay owns them now.
@@ -188,6 +195,16 @@ type prefixConn struct {
 }
 
 func (p *prefixConn) Read(b []byte) (int, error) { return p.r.Read(b) }
+
+// CloseWrite forwards the write-half shutdown to the hijacked connection.
+// Like lane's trackedConn, the wrapper would otherwise hide CloseWrite from
+// relay and break half-close semantics for every HTTP CONNECT tunnel.
+func (p *prefixConn) CloseWrite() error {
+	if h, ok := p.Conn.(interface{ CloseWrite() error }); ok {
+		return h.CloseWrite()
+	}
+	return nil
+}
 
 // isLaneFail reports whether the error means the lane could not carry the
 // request (as opposed to the remote endpoint failing).

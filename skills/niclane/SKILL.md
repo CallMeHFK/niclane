@@ -231,8 +231,10 @@ row for the *same device* is healthy, delete the static entry.
   client must actually use it: `curl --socks5-hostname` is TCP-only, and HTTP
   proxy lanes have no UDP path at all. Use a SOCKS5 lane and a client that
   speaks UDP ASSOCIATE.
-- **Connections hang open after the client is gone** → no `idle_timeout` is
-  set (0 = none). Set `idle_timeout: 5m` on that lane.
+- **Connections hang open after the client is gone** → fixed in 0.4.2:
+  tunnels now close when the client disconnects and per-connection
+  resources are released. On older versions, or for peers that keep the
+  connection open but silent, set `idle_timeout: 5m` on that lane.
 
 ## Benchmarks
 

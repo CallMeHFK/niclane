@@ -65,6 +65,18 @@ func (t *trackedConn) Close() error {
 	return t.Conn.Close()
 }
 
+// CloseWrite forwards the write-half shutdown through the wrapper. The
+// embedded net.Conn interface does not expose CloseWrite, so without this
+// method relay's half-close silently degrades to a no-op on every lane
+// egress: a client that FINs never signals the peer, and tunnels whose peer
+// waits for that FIN wedge forever when no idle timeout is configured.
+func (t *trackedConn) CloseWrite() error {
+	if h, ok := t.Conn.(interface{ CloseWrite() error }); ok {
+		return h.CloseWrite()
+	}
+	return nil
+}
+
 // ErrFailClosed is returned when the lane's egress interface is unhealthy and
 // the lane runs in strict (fail-closed) mode. Connections are rejected, never
 // silently routed through another interface.

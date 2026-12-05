@@ -1,6 +1,7 @@
 package socks5
 
 import (
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -9,6 +10,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
+	"strconv"
 	"testing"
 	"time"
 
@@ -353,5 +356,114 @@ func TestSocks5UDPDomainTarget(t *testing.T) {
 	}
 	if n < 14 || string(buf[n-4:n]) != "pong" {
 		t.Fatalf("udp domain relay mismatch: %q", buf[:n])
+	}
+}
+
+// startFinWaitBackend accepts connections, drains until the peer's FIN, then
+// answers "goodbye" — the shape of a proxy that waits for the client to
+// half-close before replying.
+func startFinWaitBackend(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				one := make([]byte, 1)
+				for {
+					if _, err := c.Read(one); err != nil {
+						break // FIN: the relay half-closed this side
+					}
+				}
+				c.Write([]byte("goodbye"))
+			}(c)
+		}
+	}()
+	return ln.Addr().String()
+}
+
+// TestSocks5TunnelHalfCloseReachesEgress: a client that FINs must signal the
+// egress peer. The lane's connection wrapper used to hide CloseWrite, so the
+// relay's half-close was a no-op and a backend waiting for the FIN never
+// replied; with no idle timeout the tunnel then lived for the process
+// lifetime, accumulating goroutines and buffers under failure-path churn.
+func TestSocks5TunnelHalfCloseReachesEgress(t *testing.T) {
+	backend := startFinWaitBackend(t)
+	host, portStr, err := net.SplitHostPort(backend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lc := &config.LaneConfig{Name: "lo", Listen: "127.0.0.1:0", BindIP: "127.0.0.1"}
+	addr := startSocks5(t, lc, nil)
+	c := dialSocks5(t, addr, "", "")
+	defer c.conn.Close()
+	c.connect(host, uint16(port))
+	c.mustWrite([]byte("hi"))
+	if err := c.conn.(*net.TCPConn).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	c.conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	buf := make([]byte, 7)
+	if _, err := io.ReadFull(c.conn, buf); err != nil {
+		t.Fatalf("no response after client half-close: %v (egress FIN never reached the backend)", err)
+	}
+	if string(buf) != "goodbye" {
+		t.Fatalf("got %q, want %q", string(buf), "goodbye")
+	}
+}
+
+// TestServeWatchersExitWithConnections: the per-connection shutdown watcher
+// must exit when its connection finishes, not park on the lane context for
+// the process lifetime. Under client churn on a failing uplink the parked
+// watchers accumulated one goroutine (and one retained conn) per accepted
+// connection without bound.
+func TestServeWatchersExitWithConnections(t *testing.T) {
+	lc := &config.LaneConfig{Name: "down", Listen: "127.0.0.1:0", Interface: "niclane-missing0"}
+	l, err := lane.New(lc, discardLogger(), metrics.NewRegistry().Register(lc.Name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Refresh()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	srv := &Server{Provider: l, Log: discardLogger(), ListenHost: "127.0.0.1", Ctx: ctx}
+	go srv.Serve(ln)
+	time.Sleep(100 * time.Millisecond)
+	base := runtime.NumGoroutine()
+	addr := ln.Addr().String()
+	for i := 0; i < 30; i++ {
+		c := dialSocks5(t, addr, "", "")
+		if code := c.connectExpectCode("127.0.0.1", 443); code == repSucceeded {
+			t.Fatal("unhealthy strict lane must reject the CONNECT")
+		}
+		c.conn.Close()
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		n := runtime.NumGoroutine()
+		if n <= base+2 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("goroutines grew from %d to %d after 30 finished connections; shutdown watchers outlive their connections", base, n)
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }

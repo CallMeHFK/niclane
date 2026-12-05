@@ -2,6 +2,7 @@ package lane
 
 import (
 	"context"
+	"io"
 	"net"
 	"testing"
 	"time"
@@ -29,6 +30,67 @@ func startStallingProxy(t *testing.T) string {
 		}
 	}()
 	return ln.Addr().String()
+}
+
+// TestEgressPreservesHalfClose is the regression test for the egress wrapper
+// hiding CloseWrite. relay half-closes the peer when one side FINs; the
+// wrapper embeds net.Conn, whose method set lacks CloseWrite, so the shutdown
+// silently became a no-op: a peer waiting for the client's FIN never saw it
+// and the tunnel wedged for the process lifetime when no idle timeout was
+// configured. The FIN must reach the upstream through the wrapper.
+func TestEgressPreservesHalfClose(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	gotFIN := make(chan struct{})
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		var head []byte
+		one := make([]byte, 1)
+		for {
+			n, err := c.Read(one)
+			if n > 0 {
+				head = append(head, one[0])
+				if len(head) >= 4 && string(head[len(head)-4:]) == "\r\n\r\n" {
+					break
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+		c.Write([]byte("HTTP/1.1 200 Connection established\r\n\r\n"))
+		io.Copy(io.Discard, c) // returns when the client's FIN arrives
+		close(gotFIN)
+	}()
+
+	l := newLane(t, &config.LaneConfig{Name: "halfclose", Upstream: "http://" + ln.Addr().String(), DNS: config.DNSSystem})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, err := l.DialContext(ctx, "tcp", "example.com:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	h, ok := conn.(interface{ CloseWrite() error })
+	if !ok {
+		t.Fatal("lane egress hides CloseWrite; relay half-close degrades to a no-op")
+	}
+	if err := h.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-gotFIN:
+	case <-time.After(3 * time.Second):
+		t.Fatal("upstream never saw the client's FIN through the egress wrapper")
+	}
 }
 
 // TestUpstreamHandshakeHonorsContextDeadline is the regression test for a
